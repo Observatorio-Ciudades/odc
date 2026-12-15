@@ -1742,7 +1742,7 @@ class PCRasterData:
         ].year.values[0]
         raster_path = (
             self.tmp_dir_name
-            / f"{self.area_of_analysis_name}_{self.index_analysis}_{available_month}_{available_year}.tif"
+            / f"{self.area_of_analysis_name}_{self.index_analysis}_{available_year}_{available_month}.tif"
         )
         raster_file = rasterio.open(raster_path)
         meta = raster_file.meta
@@ -1782,7 +1782,7 @@ class PCRasterData:
         missing_year = int(df_subset.iloc[cont].year)
         raster_path = (
             self.tmp_dir_name
-            / f"{self.area_of_analysis_name}_{self.index_analysis}_{missing_month}_{missing_year}.tif"
+            / f"{self.area_of_analysis_name}_{self.index_analysis}_{missing_year}_{missing_month}.tif"
         )
 
         with rasterio.open(raster_path, "w", **meta) as dest:
@@ -2119,7 +2119,7 @@ class RasterToPolygon:
 
         gdf_raster = self.gdf.copy()
         # read raster file
-        raster_file_dir = f"{self.tmp_dir_name}/{self.area_of_analysis_name}_{self.index_analysis}_{month}_{year}.tif"
+        raster_file_dir = f"{self.tmp_dir_name}/{self.area_of_analysis_name}_{self.index_analysis}_{year}_{month}.tif"
 
         with rasterio.open(raster_file_dir) as raster_file:
             gdf_raster = gdf_raster.to_crs(raster_file.crs)
