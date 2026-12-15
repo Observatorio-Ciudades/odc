@@ -1,7 +1,7 @@
 ################################################################################
 # Module: Analysis
 # Set of spatial data treatment and analysis functions
-# updated: 21/10/2025
+# updated: 15/12/2026
 ################################################################################
 
 
@@ -10,7 +10,8 @@ import geopandas as gpd
 import pandas as pd
 import h3
 import shapely
-from scipy.spatial import Voronoi
+from scipy.spatial import Voronoi, cKDTree
+from tqdm import tqdm
 
 import math
 from scipy import optimize, special
@@ -600,13 +601,117 @@ def sigmoidal_function_constant(
         raise RuntimeError(f"Failed to calculate sigmoid constant: {str(e)}")
 
 
+def idw_kdtree(
+    x0: np.ndarray,
+    y0: np.ndarray,
+    z0: np.ndarray,
+    xi: np.ndarray,
+    yi: np.ndarray,
+    power: int = 2,
+    k_neighbors: Optional[int] = None,
+    search_radius: Optional[float] = None
+) -> np.ndarray:
+    """
+    Interpolate values at target points using IDW with a KDTree index.
+
+    Each target point is interpolated from its k nearest observation points
+    using a scipy.spatial.cKDTree index. Targets are processed in chunks so
+    peak memory stays bounded regardless of problem size.
+
+    Parameters
+    ----------
+    x0 : numpy.ndarray
+        Array of x coordinates for known observation points.
+        Must have same length as y0 and z0 arrays.
+    y0 : numpy.ndarray
+        Array of y coordinates for known observation points.
+        Must have same length as x0 and z0 arrays.
+    z0 : numpy.ndarray
+        Array of values at known observation points.
+        Must have same length as x0 and y0 arrays. Should not contain NaN.
+    xi : numpy.ndarray
+        Array of x coordinates for interpolation target points.
+        Must have same length as yi array.
+    yi : numpy.ndarray
+        Array of y coordinates for interpolation target points.
+        Must have same length as xi array.
+    power : int, default 2
+        Exponential power parameter for distance decay weighting.
+        Higher values increase influence of nearby points.
+    k_neighbors : int, optional
+        Number of nearest observations used per target point. If None
+        (default), all observations are used, giving the exact IDW result.
+        Set to an int for a faster approximate interpolation.
+    search_radius : float, optional
+        Maximum distance for including observation points in calculations.
+        If None, all (queried) observation points are considered.
+
+    Returns
+    -------
+    numpy.ndarray
+        Array of IDW interpolated values at target point coordinates.
+        Has same length as xi and yi input arrays. Targets with no
+        observation within search_radius (or with an empty observation
+        set) are returned as NaN.
+    """
+    x0 = np.asarray(x0, dtype=float).ravel()
+    y0 = np.asarray(y0, dtype=float).ravel()
+    z0 = np.asarray(z0, dtype=float).ravel()
+    xi = np.asarray(xi, dtype=float).ravel()
+    yi = np.asarray(yi, dtype=float).ravel()
+
+    n_obs = len(x0)
+    n_targets = len(xi)
+
+    if n_targets == 0:
+        return np.array([])
+    if n_obs == 0:
+        return np.full(n_targets, np.nan)
+
+    # build the KDTree once and query targets in chunks to bound peak memory
+    tree = cKDTree(np.column_stack((x0, y0)))
+    k = n_obs if k_neighbors is None else min(int(k_neighbors), n_obs)
+    max_elems = 32_000_000  # ~256 MB of float64
+    chunk = max(1, min(n_targets, max_elems // max(k, 1)))
+
+    interp_vals = np.empty(n_targets, dtype=float)
+    for start in range(0, n_targets, chunk):
+        sl = slice(start, min(start + chunk, n_targets))
+        dists, idxs = tree.query(np.column_stack((xi[sl], yi[sl])), k=k)
+
+        # ensure 2D shape when k == 1
+        if dists.ndim == 1:
+            dists = dists.reshape(-1, 1)
+            idxs = idxs.reshape(-1, 1)
+
+        # calculate weights (epsilon avoids division by zero at exact matches)
+        weights = 1.0 / (dists + 1e-12) ** power
+
+        # strict search radius: observations beyond the radius get zero weight
+        if search_radius is not None:
+            weights = np.where(dists <= search_radius, weights, 0.0)
+
+        # normalize weights per target
+        weight_sums = weights.sum(axis=1)
+        safe_sums = np.where(weight_sums == 0, 1.0, weight_sums)
+        weights_norm = weights / safe_sums[:, np.newaxis]
+
+        # dot product of normalized weights and neighbor values
+        vals = np.einsum('ij,ij->i', weights_norm, z0[idxs])
+        # targets with no usable observation are marked as NaN
+        interp_vals[sl] = np.where(weight_sums == 0, np.nan, vals)
+
+    return interp_vals
+
+
 def interpolate_to_gdf(
     gdf: gpd.GeoDataFrame,
     x: np.ndarray,
     y: np.ndarray,
     z: np.ndarray,
     power: int = 2,
-    search_radius: Optional[float] = None
+    search_radius: Optional[float] = None,
+    k_neighbors: Optional[int] = None
 ) -> gpd.GeoDataFrame:
     """
     Interpolate values to GeoDataFrame points using inverse distance weighting.
@@ -618,7 +723,7 @@ def interpolate_to_gdf(
     Parameters
     ----------
     gdf : geopandas.GeoDataFrame
-        GeoDataFrame containing point geometries for interpolation targets.
+        Point GeoDataFrame containing point geometries for interpolation targets.
         Must contain valid geometry column with point features.
     x : numpy.ndarray
         Array of x coordinates for known observation points.
@@ -635,6 +740,10 @@ def interpolate_to_gdf(
     search_radius : float, optional
         Maximum distance for including observation points in interpolation.
         If None, all observation points are considered regardless of distance.
+    k_neighbors : int, optional
+        Number of nearest observations used per target point. If None
+        (default), all observations are used (exact IDW). Set to an int
+        for faster approximate interpolation.
 
     Returns
     -------
@@ -647,7 +756,7 @@ def interpolate_to_gdf(
     xi = np.array(gdf_int.geometry.x)
     yi = np.array(gdf_int.geometry.y)
     gdf_int['interpolated_value'] = interpolate_at_points(
-        x, y, z, xi, yi, power, search_radius)
+        x, y, z, xi, yi, power, search_radius, k_neighbors)
     return gdf_int
 
 
@@ -658,7 +767,8 @@ def idw_at_point(
     xi: float,
     yi: float,
     power: int = 2,
-    search_radius: Optional[float] = None
+    search_radius: Optional[float] = None,
+    k_neighbors: Optional[int] = None
 ) -> float:
     """
     Calculate inverse distance weighted interpolation at single point.
@@ -688,6 +798,9 @@ def idw_at_point(
     search_radius : float, optional
         Maximum distance for including observation points in calculation.
         If None, all observation points are considered.
+    k_neighbors : int, optional
+        Number of nearest observations used in the calculation. If None
+        (default), all observations are used (exact IDW).
 
     Returns
     -------
@@ -695,35 +808,24 @@ def idw_at_point(
         IDW interpolated value at target point coordinates.
         Returns -1 if no observation points within search radius.
     """
-    # stack observation coordinates
-    obs = np.column_stack((x0,y0))
-    
-    # calculate distances to target point
-    dist = np.hypot(obs[:,0] - xi, obs[:,1] - yi)
+    x0 = np.asarray(x0, dtype=float).ravel()
+    y0 = np.asarray(y0, dtype=float).ravel()
+    z0 = np.asarray(z0, dtype=float).ravel()
 
-    # filter distances by search radius
-    if search_radius:
-        idx = dist <= search_radius
-        if not np.any(idx): # if there aren't any values within search radius
+    if len(x0) == 0:
+        return -1.0
+
+    # return -1.0 sentinel when no observations are within search radius
+    if search_radius is not None:
+        dist = np.hypot(x0 - xi, y0 - yi)
+        if not np.any(dist <= search_radius):
             return -1.0
 
-        dist = dist[idx]
-        z0 = z0[np.squeeze(idx)]
-
-    # calculate weights
-    weights = 1.0 / (dist + 1e-12)**power
-    # weights sum to 1 by row
-    weights /= weights.sum(axis=0)
-
-    # check if no observation points are within limit distance
-    if weights.shape[0] == 0:
-        if z0.ndim == 1:
-            return np.full(1, -1.0)
-        else:
-            return np.full(z0.shape[1], -1.0)
-    # calculate dot product of weight matrix and z value matrix
-    int_value = np.dot(weights.T, z0)
-    return float(int_value)
+    value = idw_kdtree(
+        x0, y0, z0, [xi], [yi],
+        power=power, k_neighbors=k_neighbors, search_radius=search_radius
+    )[0]
+    return float(value)
 
 
 def interpolate_at_points(
@@ -733,7 +835,8 @@ def interpolate_at_points(
     xi: np.ndarray,
     yi: np.ndarray,
     power: int = 2,
-    search_radius: Optional[float] = None
+    search_radius: Optional[float] = None,
+    k_neighbors: Optional[int] = None
 ) -> np.ndarray:
     """
     Interpolate values at multiple points using inverse distance weighting.
@@ -765,6 +868,10 @@ def interpolate_at_points(
     search_radius : float, optional
         Maximum distance for including observation points in calculations.
         If None, all observation points are considered for each target.
+    k_neighbors : int, optional
+        Number of nearest observations used per target point. If None
+        (default), all observations are used (exact IDW). Set to an int
+        for a faster approximate interpolation.
 
     Returns
     -------
@@ -772,36 +879,123 @@ def interpolate_at_points(
         Array of IDW interpolated values at target point coordinates.
         Has same length as xi and yi input arrays.
     """
-    x0 = np.asarray(x0).ravel()
-    y0 = np.asarray(y0).ravel()
-    z0 = np.asarray(z0).ravel()
-    xi = np.asarray(xi).ravel()
-    yi = np.asarray(yi).ravel()
-
-    # format observed points data
-    obs = np.vstack((x0, y0)).T
-
-    # format interpolation points data
-    interp = np.vstack((xi, yi)).T
-
-    # calculate linear distance in x and y
-    diff = obs[:,np.newaxis,:] - interp[np.newaxis,:,:]
-    dist = np.hypot(diff[...,0], diff[...,1])
+    values = idw_kdtree(
+        x0, y0, z0, xi, yi,
+        power=power, k_neighbors=k_neighbors, search_radius=search_radius
+    )
+    # targets without usable observations get 0.0
+    return np.where(np.isnan(values), 0.0, values)
 
 
-    # filter data by search radius:where
-    if search_radius:
-        idx = dist<=search_radius
-        dist = np.where(idx, dist, np.nan)
+def fill_missing_values_idw(
+    gdf: gpd.GeoDataFrame,
+    value_columns: Union[str, list],
+    group_col: Optional[str] = None,
+    power: int = 2,
+    k_neighbors: Optional[int] = None,
+    search_radius: Optional[float] = None
+) -> gpd.GeoDataFrame:
+    """
+    Fill NaN values in a GeoDataFrame using KDTree-based IDW interpolation.
 
-    # calculate weights
-    weights = 1.0/(dist+1e-12)**power
-    weights /= np.nansum(weights, axis=0)
+    For each group (or the whole GeoDataFrame when group_col is None) and
+    each value column, known (non-NaN) points are used as IDW sources to
+    estimate the unknown (NaN) points in a single vectorized KDTree query.
 
-    # caculate dot product of weight matrix and z value matrix
-    int_value = np.where(np.isnan(weights.T),0,weights.T).dot(np.where(np.isnan(z0),0,z0))
+    Parameters
+    ----------
+    gdf : geopandas.GeoDataFrame
+        GeoDataFrame with point geometries and value columns containing NaNs.
+    value_columns : str or list of str
+        Column name(s) to fill. Must be present in gdf.
+    group_col : str, optional
+        Column used to group spatial units (e.g. an h3 resolution column).
+        Interpolation is performed independently within each group.
+        If None (default), the whole GeoDataFrame is a single group.
+    power : int, default 2
+        Exponential power parameter for distance decay weighting.
+    k_neighbors : int, optional
+        Number of nearest observations used per target point. If None
+        (default), all observations are used (exact IDW).
+    search_radius : float, optional
+        Maximum distance for including observation points in calculations.
 
-    return int_value
+    Returns
+    -------
+    geopandas.GeoDataFrame
+        Copy of gdf with NaN values filled. Targets with no available
+        observation are filled with the global mean of the known values
+        of that column within the group.
+
+    Raises
+    ------
+    TypeError
+        If gdf is not a GeoDataFrame.
+    ValueError
+        If required columns are missing.
+    """
+    if not isinstance(gdf, gpd.GeoDataFrame):
+        raise TypeError("gdf must be a GeoDataFrame")
+
+    if isinstance(value_columns, str):
+        value_columns = [value_columns]
+
+    missing_cols = [col for col in value_columns if col not in gdf.columns]
+    if missing_cols:
+        raise ValueError(f"Columns {missing_cols} not found in gdf")
+
+    if group_col is not None and group_col not in gdf.columns:
+        raise ValueError(f"Column '{group_col}' not found in gdf")
+
+    if group_col is not None:
+        groups = list(gdf.groupby(group_col))
+    else:
+        groups = [(None, gdf)]
+
+    filled_frames = []
+    for _, grp in tqdm(groups, desc="Groups", unit="grp"):
+        grp_filled = grp.copy()
+
+        for col in value_columns:
+            mask_unknown = grp_filled[col].isna()
+
+            if not mask_unknown.any():
+                continue  # column already complete
+
+            # known points are the IDW sources
+            known = grp_filled.loc[~mask_unknown]
+            if len(known) == 0:
+                log(f"Column '{col}': no known values, leaving NaNs unchanged.")
+                continue
+            x0 = known.geometry.x.values
+            y0 = known.geometry.y.values
+            z0 = known[col].to_numpy(dtype=float)
+
+            # unknown points are the interpolation targets
+            unknown = grp_filled.loc[mask_unknown]
+            xi = unknown.geometry.x.values
+            yi = unknown.geometry.y.values
+
+            interp_vals = idw_kdtree(
+                x0, y0, z0, xi, yi,
+                power=power, k_neighbors=k_neighbors, search_radius=search_radius
+            )
+
+            # targets with no available observation get the group's global mean
+            no_neighbor = np.isnan(interp_vals)
+            if no_neighbor.any():
+                global_mean = float(np.nanmean(z0))
+                log(f"Column '{col}': {int(no_neighbor.sum())} target(s) without "
+                    f"neighbors, assigned global mean {global_mean:.6g}.")
+                interp_vals = np.where(no_neighbor, global_mean, interp_vals)
+
+            grp_filled.loc[mask_unknown, col] = interp_vals
+
+        filled_frames.append(grp_filled)
+
+    if group_col is not None:
+        return pd.concat(filled_frames).sort_index()
+    return filled_frames[0]
 
 
 def weighted_average(
