@@ -295,9 +295,159 @@ class TestAnalysisFunctions:
         yi = np.array([0.5, 0.25])
         
         result = analysis.interpolate_at_points(x0, y0, z0, xi, yi)
-        
+
         assert isinstance(result, np.ndarray)
         assert len(result) == len(xi)
+
+    # Test idw_kdtree function
+    def test_idw_kdtree_basic(self):
+        """Test KDTree IDW interpolation at multiple points."""
+        x0 = np.array([0.0, 1.0, 0.0, 1.0])
+        y0 = np.array([0.0, 0.0, 1.0, 1.0])
+        z0 = np.array([10.0, 20.0, 30.0, 40.0])
+        xi = np.array([0.5, 0.25])
+        yi = np.array([0.5, 0.25])
+
+        result = analysis.idw_kdtree(x0, y0, z0, xi, yi)
+
+        assert isinstance(result, np.ndarray)
+        assert len(result) == len(xi)
+        assert np.all((result >= 10.0) & (result <= 40.0))
+
+    def test_idw_kdtree_exact_at_observation(self):
+        """Target coinciding with an observation returns that observation's value."""
+        x0 = np.array([0.0, 1.0, 0.0, 1.0])
+        y0 = np.array([0.0, 0.0, 1.0, 1.0])
+        z0 = np.array([10.0, 20.0, 30.0, 40.0])
+
+        result = analysis.idw_kdtree(x0, y0, z0, [0.0], [0.0])
+
+        assert result[0] == pytest.approx(10.0)
+
+    def test_idw_kdtree_matches_legacy_full_matrix(self):
+        """Default k_neighbors=None must match the legacy full-matrix IDW."""
+        rng = np.random.default_rng(42)
+        x0 = rng.uniform(0, 10, 60)
+        y0 = rng.uniform(0, 10, 60)
+        z0 = rng.uniform(0, 100, 60)
+        xi = rng.uniform(0, 10, 25)
+        yi = rng.uniform(0, 10, 25)
+
+        result = analysis.idw_kdtree(x0, y0, z0, xi, yi)
+
+        # legacy full-matrix reference
+        obs = np.column_stack((x0, y0))
+        interp = np.column_stack((xi, yi))
+        dist = np.hypot(obs[:, None, 0] - interp[None, :, 0],
+                        obs[:, None, 1] - interp[None, :, 1])
+        weights = 1.0 / (dist + 1e-12) ** 2
+        weights /= weights.sum(axis=0)
+        expected = weights.T @ z0
+
+        assert np.allclose(result, expected)
+
+    def test_idw_kdtree_search_radius_outside(self):
+        """Targets with no observation within radius: NaN from core, 0.0 from legacy wrapper."""
+        x0 = np.array([0.0])
+        y0 = np.array([0.0])
+        z0 = np.array([10.0])
+
+        result = analysis.idw_kdtree(x0, y0, z0, [100.0], [100.0], search_radius=1.0)
+        assert np.isnan(result[0])
+
+        legacy = analysis.interpolate_at_points(x0, y0, z0, [100.0], [100.0], search_radius=1.0)
+        assert legacy[0] == 0.0
+
+    def test_idw_kdtree_k_neighbors_approximation(self):
+        """k_neighbors limits the neighborhood but stays within the value range."""
+        rng = np.random.default_rng(1)
+        x0 = rng.uniform(0, 10, 50)
+        y0 = rng.uniform(0, 10, 50)
+        z0 = rng.uniform(0, 100, 50)
+        xi = rng.uniform(0, 10, 10)
+        yi = rng.uniform(0, 10, 10)
+
+        result = analysis.idw_kdtree(x0, y0, z0, xi, yi, k_neighbors=5)
+
+        assert len(result) == 10
+        assert np.all((result >= z0.min()) & (result <= z0.max()))
+
+    def test_idw_kdtree_empty_inputs(self):
+        """Empty observation or target sets are handled gracefully."""
+        x0 = np.array([0.0])
+        y0 = np.array([0.0])
+        z0 = np.array([1.0])
+
+        assert np.all(np.isnan(analysis.idw_kdtree([], [], [], [1.0], [1.0])))
+        assert len(analysis.idw_kdtree(x0, y0, z0, [], [])) == 0
+
+    def test_idw_at_point_no_neighbors_in_radius(self):
+        """Legacy -1.0 sentinel is preserved when the radius excludes all observations."""
+        x0 = np.array([0.0])
+        y0 = np.array([0.0])
+        z0 = np.array([10.0])
+
+        result = analysis.idw_at_point(x0, y0, z0, 100.0, 100.0, search_radius=1.0)
+
+        assert result == -1.0
+
+    def test_interpolate_to_gdf_with_k_neighbors(self):
+        """interpolate_to_gdf passes k_neighbors through to the KDTree engine."""
+        x = np.array([0.0, 1.0, 0.0, 1.0])
+        y = np.array([0.0, 0.0, 1.0, 1.0])
+        z = np.array([10.0, 20.0, 30.0, 40.0])
+        target_gdf = gpd.GeoDataFrame({
+            'geometry': [Point(0.5, 0.5)]
+        }, crs='EPSG:4326')
+
+        result = analysis.interpolate_to_gdf(target_gdf, x, y, z, k_neighbors=2)
+
+        assert 'interpolated_value' in result.columns
+        assert 10.0 <= result['interpolated_value'].iloc[0] <= 40.0
+
+    # Test fill_missing_values_idw function
+    def test_fill_missing_values_idw_basic(self):
+        """NaN values are filled by IDW from known points."""
+        gdf = gpd.GeoDataFrame({
+            'value': [10.0, 20.0, np.nan, 40.0],
+            'geometry': [Point(0, 0), Point(1, 0), Point(0.5, 0.5), Point(1, 1)]
+        }, crs='EPSG:4326')
+
+        result = analysis.fill_missing_values_idw(gdf, 'value')
+
+        assert result['value'].notna().all()
+        assert 10.0 <= result['value'].iloc[2] <= 40.0
+        # original GeoDataFrame is not modified
+        assert np.isnan(gdf['value'].iloc[2])
+
+    def test_fill_missing_values_idw_grouped(self):
+        """Interpolation runs independently per group_col value."""
+        gdf = gpd.GeoDataFrame({
+            'res': [8, 8, 9, 9],
+            'value': [10.0, np.nan, 90.0, np.nan],
+            'geometry': [Point(0, 0), Point(1, 0), Point(0, 0), Point(1, 0)]
+        }, crs='EPSG:4326')
+
+        result = analysis.fill_missing_values_idw(gdf, 'value', group_col='res')
+
+        assert result['value'].notna().all()
+        # each group has a single known source, so targets take that value
+        assert result.loc[result['res'] == 8, 'value'].eq(10.0).all()
+        assert result.loc[result['res'] == 9, 'value'].eq(90.0).all()
+
+    def test_fill_missing_values_idw_validation(self):
+        """Invalid inputs raise TypeError/ValueError."""
+        gdf = gpd.GeoDataFrame({
+            'value': [1.0],
+            'geometry': [Point(0, 0)]
+        }, crs='EPSG:4326')
+
+        with pytest.raises(TypeError):
+            analysis.fill_missing_values_idw(pd.DataFrame({'value': [1.0]}), 'value')
+        with pytest.raises(ValueError):
+            analysis.fill_missing_values_idw(gdf, 'missing_col')
+        with pytest.raises(ValueError):
+            analysis.fill_missing_values_idw(gdf, 'value', group_col='nope')
 
     # Test weighted_average function
     def test_weighted_average_basic(self):
