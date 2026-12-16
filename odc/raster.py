@@ -819,6 +819,14 @@ class PCRasterData:
         # gather links for the date range from planetary computer
         self.gather_items()
 
+        # in fallback mode, recompute the tile/cloud table once per month so
+        # df_tile and date_list are month-scoped and up to date
+        if self.compute_month_fallback:
+            self.available_datasets()
+
+        # order this month's dates: fully-clear dates first, partial after
+        self._set_dates_ordered()
+
         while self.iter_count <= self.MAX_RETRY_ATTEMPTS:
 
             # gather links from dates that are within date_list
@@ -890,8 +898,7 @@ class PCRasterData:
                 )
 
                 # --- FIND BEST DATES PER TILE - From all month's available items, find the date with lowest cloud coverage for each tile
-                # Re-create df_tile (tiles with cloud pct dataframe) for currently explored dates
-                self.available_datasets()
+                # df_tile is already month-scoped (recomputed once per month after gather_items)
                 df_tile_current = self.df_tile.copy()
                 # Drop 'avg_cloud' column
                 df_tile_current.drop(columns=["avg_cloud"], inplace=True)
@@ -949,10 +956,7 @@ class PCRasterData:
                                 f"Appended item for tile {tile.replace('_cloud', '')} on date {item.datetime.date()} to month fallback analysis."
                             )
 
-                # --- CREATE LINKS DICTIONARY - Create dictionary of links with best dates and tiles only.
-                # change date_list to dates_month_min_cloud to create assets_hrefs with best dates only
-                self.date_list = dates_month_min_cloud
-                # build assets_hrefs manually from filtered_items only
+                # --- CREATE LINKS DICTIONARY - Sign and keep only the best (date, tile) pairs, one date per tile
                 assets_hrefs_filtered = {}
                 for item in filtered_items:
                     d = item.datetime.date()
@@ -963,25 +967,14 @@ class PCRasterData:
                             pc.sign(self._find_asset_by_band_common_name(item, b).href)
                         )
 
-                # Then build best_links_by_band from this filtered dict
-                # recover complete date list if using compute_month_fallback, since the full date list is used in other parts of the code
-                self.date_list = self.complete_date_list
-
                 # --- PROCESS LINKS - Use links_iteration() function
-                # Create one month dictionary with bands as keys and list of links as values
+                # Create one month dictionary with bands as keys and the best tiles as values
                 best_links_by_band = {}
-                for data_position in range(len(dates_month_min_cloud)):
-                    current_link_dct = self.assets_hrefs[
-                        dates_month_min_cloud[data_position]
-                    ]
-                    for band, links in current_link_dct.items():
+                for band_links in assets_hrefs_filtered.values():
+                    for band, links in band_links.items():
                         if band not in best_links_by_band:
-                            best_links_by_band[
-                                band
-                            ] = []  # Initialize list if band not in dictionary
-                        best_links_by_band[band].extend(
-                            links
-                        )  # Append links to the list for the band
+                            best_links_by_band[band] = []
+                        best_links_by_band[band].extend(links)
                 # Process all available links for the month
                 checker = self.links_iteration(
                     checker, bands_links=best_links_by_band, specific_date=(False, None)
@@ -1311,7 +1304,15 @@ class PCRasterData:
             "width": mosaic.shape[2],
             "transform": out_trans,
         })
-        tmp_files = []
+
+        # close tile handles and remove temporary reprojected files
+        for src in src_files_to_mosaic:
+            src.close()
+        for tmp in tmp_files:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
         if upscale:
             # save raster
@@ -1362,7 +1363,6 @@ class PCRasterData:
                 )
 
             ds.close()
-        src.close()
 
         return mosaic, out_trans, meta
 
@@ -1478,11 +1478,12 @@ class PCRasterData:
         """
         Prepare date filtering for current month's processing.
 
-        Sets up date arrays and time ranges for downloading data
-        specific to the current month being processed.
+        Sets up the time range for downloading data specific to the
+        current month being processed. The month's dates are ordered
+        afterwards by _set_dates_ordered(), once items are gathered.
 
         Sets:
-            Sets self.dates_ordered attribute with filtered dates
+            Sets self.time_of_interest attribute with the month range
         """
 
         log(f"\n Starting new analysis for {self.month_}/{self.year_}")
@@ -1498,17 +1499,36 @@ class PCRasterData:
             + f"-{self.month_:02d}-{last_day.day:02d}"
         ]
 
-        # dates according to cloud coverage
-        date_order = [
-            True if (d.month == self.month_) and (d.year == self.year_) else False
-            for d in self.date_list
-        ]
-        date_array = np.array(self.date_list)
-        date_filter = np.array(date_order)
-        dates_ordered = date_array[date_filter]
-
-        self.dates_ordered = dates_ordered
         self.time_of_interest = time_of_interest
+
+    def _set_dates_ordered(self) -> None:
+        """
+        Order the current month's dates for single-date attempts.
+
+        Dates where every tile is within the cloud limit are tried first
+        (in cloud-coverage order); dates with partial tile coverage are tried
+        afterwards. In fallback mode, partial dates are handled by the
+        month fallback mosaic if no single date succeeds.
+
+        Sets:
+            Sets self.dates_ordered attribute
+        """
+        in_month = [
+            d
+            for d in self.date_list
+            if d.month == self.month_ and d.year == self.year_
+        ]
+
+        if self.compute_month_fallback and self.df_tile is not None:
+            # dates with no cloudy tile (all tile columns non-NaN)
+            clear_dates = set(self.df_tile.dropna().index)
+            ordered = [d for d in in_month if d in clear_dates] + [
+                d for d in in_month if d not in clear_dates
+            ]
+        else:
+            ordered = in_month
+
+        self.dates_ordered = np.array(ordered)
 
     def save_output_raster(
         self,
