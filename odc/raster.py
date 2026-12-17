@@ -6,7 +6,6 @@
 
 import multiprocessing as mp
 import os
-import tempfile
 from datetime import datetime
 from multiprocessing import Pool
 from pathlib import Path
@@ -27,7 +26,8 @@ from pystac_client import Client
 from rasterio.enums import Resampling
 from rasterio.fill import fillnodata
 from rasterio.merge import merge
-from rasterio.warp import calculate_default_transform, reproject
+from rasterio.vrt import WarpedVRT
+from rasterio.warp import calculate_default_transform, transform_bounds
 from tqdm import tqdm
 
 from .data import *
@@ -1189,45 +1189,13 @@ class PCRasterData:
 
             log(f"Starting save: {b}")
 
+            # mosaic_raster already returns the mosaic bounded to the AOI,
+            # so a single save replaces the previous save-full/crop/save-again
             output_raster_path = self.processing_raster_dir / f"{b}.tiff"
             self.save_output_raster(
                 raster_array[b][0], output_raster_path, raster_array[b][2]
             )
-
-            raster_array[b][0] = [np.nan]
             log("Finished saving complete dataset")
-
-            log("Starting crop")
-            gdf_bb = self.gdf_bb
-            with rasterio.open(output_raster_path) as src:
-                gdf_bb = gdf_bb.to_crs(src.crs)
-                shapes = [
-                    gdf_bb.iloc[feature].geometry for feature in range(len(gdf_bb))
-                ]
-                raster_array[b][0], raster_array[b][1] = rasterio.mask.mask(
-                    src, shapes, crop=True
-                )
-                raster_array[b][2] = src.meta
-                raster_array[b][2].update(
-                    {
-                        "driver": "GTiff",
-                        "dtype": "float32",
-                        "height": raster_array[b][0].shape[1],
-                        "width": raster_array[b][0].shape[2],
-                        "transform": raster_array[b][1],
-                        "crs": self.projection_crs,
-                    }
-                )
-                src.close()
-
-            output_raster_path = self.processing_raster_dir / f"{b}.tiff"
-            self.save_output_raster(
-                raster_array[b][0], output_raster_path, raster_array[b][2]
-            )
-
-            raster_array[b][0] = raster_array[b][0].astype("float32")
-
-            log(f"Finished cropping: {b}")
 
             log(f"Finished processing {b}")
 
@@ -1238,6 +1206,10 @@ class PCRasterData:
     ) -> Tuple[np.ndarray, Any, Dict]:
         """
         Merge multiple raster tiles into a single mosaic.
+
+        Tiles are wrapped in WarpedVRT (reprojection on read) and the merge is
+        bounded to the area of interest (self.gdf_bb), so only the AOI window
+        is read from each tile. No temporary files are created.
 
         Args:
             raster_asset_list: List of raster file URLs or paths to merge
@@ -1250,52 +1222,59 @@ class PCRasterData:
             - meta: Metadata dictionary for the mosaic
         """
 
+        # Area-of-interest window in the target CRS. Bounding the merge to it
+        # makes each tile read only the overlapping windows instead of the
+        # full tile (no full download, no temporary files).
+        if self.gdf_bb is not None:
+            aoi_bounds = transform_bounds(
+                self.gdf_bb.crs,
+                self.projection_crs,
+                *self.gdf_bb.total_bounds,
+            )
+        else:
+            aoi_bounds = None
+
+        # Target grid of the tiles expressed in the target CRS (shared by all
+        # tiles of a band); used both for the WarpedVRT and the merge
+        with rasterio.open(raster_asset_list[0]) as first:
+            default_transform, default_width, default_height = (
+                calculate_default_transform(
+                    first.crs,
+                    self.projection_crs,
+                    first.width,
+                    first.height,
+                    *first.bounds,
+                )
+            )
+        res = (abs(default_transform.a), abs(default_transform.e))
+
+        # Wrap each tile in a WarpedVRT so reprojection happens on read, only
+        # for the windows requested by the bounded merge
         src_files_to_mosaic = []
-
-        # Raster reprojection
-        tmp_files = []
+        parent_datasets = []
         for assets in raster_asset_list:
-            with rasterio.open(assets) as src:
-                # Reproject if necessary
-                if src.crs != self.projection_crs:
-                    log(f"mosaic_raster() - Reprojecting tile.")
-                    # Crear transform and new metadata
-                    transform, width, height = calculate_default_transform(
-                        src.crs, self.projection_crs, src.width, src.height, *src.bounds
+            src = rasterio.open(assets)
+            if src.crs != self.projection_crs:
+                log("mosaic_raster() - Reprojecting tile on read (WarpedVRT).")
+                src_files_to_mosaic.append(
+                    WarpedVRT(
+                        src,
+                        crs=self.projection_crs,
+                        transform=default_transform,
+                        width=default_width,
+                        height=default_height,
+                        resampling=Resampling.nearest,
                     )
-                    kwargs = src.meta.copy()
-                    kwargs.update(
-                        {
-                            "crs": self.projection_crs,
-                            "transform": transform,
-                            "width": width,
-                            "height": height,
-                        }
-                    )
+                )
+                parent_datasets.append(src)
+            else:
+                src_files_to_mosaic.append(src)
 
-                    # Save temporary reprojected file
-                    tmp_file = tempfile.NamedTemporaryFile(
-                        suffix=".tif", delete=False
-                    ).name
-                    with rasterio.open(tmp_file, "w", **kwargs) as dst:
-                        for i in range(1, src.count + 1):
-                            reproject(
-                                source=rasterio.band(src, i),
-                                destination=rasterio.band(dst, i),
-                                src_transform=src.transform,
-                                src_crs=src.crs,
-                                dst_transform=transform,
-                                dst_crs=self.projection_crs,
-                                resampling=Resampling.nearest,
-                            )
-                    tmp_files.append(tmp_file)
-                    src_files_to_mosaic.append(rasterio.open(tmp_file))
-                else:
-                    src_files_to_mosaic.append(rasterio.open(assets))
-
-        # Merge raster tiles
+        # Merge raster tiles, bounded to the area of interest
         log(f"mosaic_raster() - Merging {len(src_files_to_mosaic)} tiles.")
-        mosaic, out_trans = merge(src_files_to_mosaic, method="first")
+        mosaic, out_trans = merge(
+            src_files_to_mosaic, bounds=aoi_bounds, res=res, method="first"
+        )
         log(f"mosaic_raster() - Merged {len(src_files_to_mosaic)} tiles.")
 
         meta = src_files_to_mosaic[0].meta.copy()
@@ -1305,14 +1284,11 @@ class PCRasterData:
             "transform": out_trans,
         })
 
-        # close tile handles and remove temporary reprojected files
+        # close tile handles
         for src in src_files_to_mosaic:
             src.close()
-        for tmp in tmp_files:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
+        for src in parent_datasets:
+            src.close()
 
         if upscale:
             # save raster
