@@ -6,7 +6,6 @@
 
 import multiprocessing as mp
 import os
-import tempfile
 from datetime import datetime
 from multiprocessing import Pool
 from pathlib import Path
@@ -27,7 +26,8 @@ from pystac_client import Client
 from rasterio.enums import Resampling
 from rasterio.fill import fillnodata
 from rasterio.merge import merge
-from rasterio.warp import calculate_default_transform, reproject
+from rasterio.vrt import WarpedVRT
+from rasterio.warp import calculate_default_transform, transform_bounds
 from tqdm import tqdm
 
 from .data import *
@@ -819,6 +819,14 @@ class PCRasterData:
         # gather links for the date range from planetary computer
         self.gather_items()
 
+        # in fallback mode, recompute the tile/cloud table once per month so
+        # df_tile and date_list are month-scoped and up to date
+        if self.compute_month_fallback:
+            self.available_datasets()
+
+        # order this month's dates: fully-clear dates first, partial after
+        self._set_dates_ordered()
+
         while self.iter_count <= self.MAX_RETRY_ATTEMPTS:
 
             # gather links from dates that are within date_list
@@ -890,8 +898,7 @@ class PCRasterData:
                 )
 
                 # --- FIND BEST DATES PER TILE - From all month's available items, find the date with lowest cloud coverage for each tile
-                # Re-create df_tile (tiles with cloud pct dataframe) for currently explored dates
-                self.available_datasets()
+                # df_tile is already month-scoped (recomputed once per month after gather_items)
                 df_tile_current = self.df_tile.copy()
                 # Drop 'avg_cloud' column
                 df_tile_current.drop(columns=["avg_cloud"], inplace=True)
@@ -949,10 +956,7 @@ class PCRasterData:
                                 f"Appended item for tile {tile.replace('_cloud', '')} on date {item.datetime.date()} to month fallback analysis."
                             )
 
-                # --- CREATE LINKS DICTIONARY - Create dictionary of links with best dates and tiles only.
-                # change date_list to dates_month_min_cloud to create assets_hrefs with best dates only
-                self.date_list = dates_month_min_cloud
-                # build assets_hrefs manually from filtered_items only
+                # --- CREATE LINKS DICTIONARY - Sign and keep only the best (date, tile) pairs, one date per tile
                 assets_hrefs_filtered = {}
                 for item in filtered_items:
                     d = item.datetime.date()
@@ -963,25 +967,14 @@ class PCRasterData:
                             pc.sign(self._find_asset_by_band_common_name(item, b).href)
                         )
 
-                # Then build best_links_by_band from this filtered dict
-                # recover complete date list if using compute_month_fallback, since the full date list is used in other parts of the code
-                self.date_list = self.complete_date_list
-
                 # --- PROCESS LINKS - Use links_iteration() function
-                # Create one month dictionary with bands as keys and list of links as values
+                # Create one month dictionary with bands as keys and the best tiles as values
                 best_links_by_band = {}
-                for data_position in range(len(dates_month_min_cloud)):
-                    current_link_dct = self.assets_hrefs[
-                        dates_month_min_cloud[data_position]
-                    ]
-                    for band, links in current_link_dct.items():
+                for band_links in assets_hrefs_filtered.values():
+                    for band, links in band_links.items():
                         if band not in best_links_by_band:
-                            best_links_by_band[
-                                band
-                            ] = []  # Initialize list if band not in dictionary
-                        best_links_by_band[band].extend(
-                            links
-                        )  # Append links to the list for the band
+                            best_links_by_band[band] = []
+                        best_links_by_band[band].extend(links)
                 # Process all available links for the month
                 checker = self.links_iteration(
                     checker, bands_links=best_links_by_band, specific_date=(False, None)
@@ -1196,45 +1189,13 @@ class PCRasterData:
 
             log(f"Starting save: {b}")
 
+            # mosaic_raster already returns the mosaic bounded to the AOI,
+            # so a single save replaces the previous save-full/crop/save-again
             output_raster_path = self.processing_raster_dir / f"{b}.tiff"
             self.save_output_raster(
                 raster_array[b][0], output_raster_path, raster_array[b][2]
             )
-
-            raster_array[b][0] = [np.nan]
             log("Finished saving complete dataset")
-
-            log("Starting crop")
-            gdf_bb = self.gdf_bb
-            with rasterio.open(output_raster_path) as src:
-                gdf_bb = gdf_bb.to_crs(src.crs)
-                shapes = [
-                    gdf_bb.iloc[feature].geometry for feature in range(len(gdf_bb))
-                ]
-                raster_array[b][0], raster_array[b][1] = rasterio.mask.mask(
-                    src, shapes, crop=True
-                )
-                raster_array[b][2] = src.meta
-                raster_array[b][2].update(
-                    {
-                        "driver": "GTiff",
-                        "dtype": "float32",
-                        "height": raster_array[b][0].shape[1],
-                        "width": raster_array[b][0].shape[2],
-                        "transform": raster_array[b][1],
-                        "crs": self.projection_crs,
-                    }
-                )
-                src.close()
-
-            output_raster_path = self.processing_raster_dir / f"{b}.tiff"
-            self.save_output_raster(
-                raster_array[b][0], output_raster_path, raster_array[b][2]
-            )
-
-            raster_array[b][0] = raster_array[b][0].astype("float32")
-
-            log(f"Finished cropping: {b}")
 
             log(f"Finished processing {b}")
 
@@ -1245,6 +1206,10 @@ class PCRasterData:
     ) -> Tuple[np.ndarray, Any, Dict]:
         """
         Merge multiple raster tiles into a single mosaic.
+
+        Tiles are wrapped in WarpedVRT (reprojection on read) and the merge is
+        bounded to the area of interest (self.gdf_bb), so only the AOI window
+        is read from each tile. No temporary files are created.
 
         Args:
             raster_asset_list: List of raster file URLs or paths to merge
@@ -1257,52 +1222,59 @@ class PCRasterData:
             - meta: Metadata dictionary for the mosaic
         """
 
+        # Area-of-interest window in the target CRS. Bounding the merge to it
+        # makes each tile read only the overlapping windows instead of the
+        # full tile (no full download, no temporary files).
+        if self.gdf_bb is not None:
+            aoi_bounds = transform_bounds(
+                self.gdf_bb.crs,
+                self.projection_crs,
+                *self.gdf_bb.total_bounds,
+            )
+        else:
+            aoi_bounds = None
+
+        # Target grid of the tiles expressed in the target CRS (shared by all
+        # tiles of a band); used both for the WarpedVRT and the merge
+        with rasterio.open(raster_asset_list[0]) as first:
+            default_transform, default_width, default_height = (
+                calculate_default_transform(
+                    first.crs,
+                    self.projection_crs,
+                    first.width,
+                    first.height,
+                    *first.bounds,
+                )
+            )
+        res = (abs(default_transform.a), abs(default_transform.e))
+
+        # Wrap each tile in a WarpedVRT so reprojection happens on read, only
+        # for the windows requested by the bounded merge
         src_files_to_mosaic = []
-
-        # Raster reprojection
-        tmp_files = []
+        parent_datasets = []
         for assets in raster_asset_list:
-            with rasterio.open(assets) as src:
-                # Reproject if necessary
-                if src.crs != self.projection_crs:
-                    log(f"mosaic_raster() - Reprojecting tile.")
-                    # Crear transform and new metadata
-                    transform, width, height = calculate_default_transform(
-                        src.crs, self.projection_crs, src.width, src.height, *src.bounds
+            src = rasterio.open(assets)
+            if src.crs != self.projection_crs:
+                log("mosaic_raster() - Reprojecting tile on read (WarpedVRT).")
+                src_files_to_mosaic.append(
+                    WarpedVRT(
+                        src,
+                        crs=self.projection_crs,
+                        transform=default_transform,
+                        width=default_width,
+                        height=default_height,
+                        resampling=Resampling.nearest,
                     )
-                    kwargs = src.meta.copy()
-                    kwargs.update(
-                        {
-                            "crs": self.projection_crs,
-                            "transform": transform,
-                            "width": width,
-                            "height": height,
-                        }
-                    )
+                )
+                parent_datasets.append(src)
+            else:
+                src_files_to_mosaic.append(src)
 
-                    # Save temporary reprojected file
-                    tmp_file = tempfile.NamedTemporaryFile(
-                        suffix=".tif", delete=False
-                    ).name
-                    with rasterio.open(tmp_file, "w", **kwargs) as dst:
-                        for i in range(1, src.count + 1):
-                            reproject(
-                                source=rasterio.band(src, i),
-                                destination=rasterio.band(dst, i),
-                                src_transform=src.transform,
-                                src_crs=src.crs,
-                                dst_transform=transform,
-                                dst_crs=self.projection_crs,
-                                resampling=Resampling.nearest,
-                            )
-                    tmp_files.append(tmp_file)
-                    src_files_to_mosaic.append(rasterio.open(tmp_file))
-                else:
-                    src_files_to_mosaic.append(rasterio.open(assets))
-
-        # Merge raster tiles
+        # Merge raster tiles, bounded to the area of interest
         log(f"mosaic_raster() - Merging {len(src_files_to_mosaic)} tiles.")
-        mosaic, out_trans = merge(src_files_to_mosaic, method="first")
+        mosaic, out_trans = merge(
+            src_files_to_mosaic, bounds=aoi_bounds, res=res, method="first"
+        )
         log(f"mosaic_raster() - Merged {len(src_files_to_mosaic)} tiles.")
 
         meta = src_files_to_mosaic[0].meta.copy()
@@ -1311,7 +1283,12 @@ class PCRasterData:
             "width": mosaic.shape[2],
             "transform": out_trans,
         })
-        tmp_files = []
+
+        # close tile handles
+        for src in src_files_to_mosaic:
+            src.close()
+        for src in parent_datasets:
+            src.close()
 
         if upscale:
             # save raster
@@ -1362,7 +1339,6 @@ class PCRasterData:
                 )
 
             ds.close()
-        src.close()
 
         return mosaic, out_trans, meta
 
@@ -1478,11 +1454,12 @@ class PCRasterData:
         """
         Prepare date filtering for current month's processing.
 
-        Sets up date arrays and time ranges for downloading data
-        specific to the current month being processed.
+        Sets up the time range for downloading data specific to the
+        current month being processed. The month's dates are ordered
+        afterwards by _set_dates_ordered(), once items are gathered.
 
         Sets:
-            Sets self.dates_ordered attribute with filtered dates
+            Sets self.time_of_interest attribute with the month range
         """
 
         log(f"\n Starting new analysis for {self.month_}/{self.year_}")
@@ -1498,17 +1475,36 @@ class PCRasterData:
             + f"-{self.month_:02d}-{last_day.day:02d}"
         ]
 
-        # dates according to cloud coverage
-        date_order = [
-            True if (d.month == self.month_) and (d.year == self.year_) else False
-            for d in self.date_list
-        ]
-        date_array = np.array(self.date_list)
-        date_filter = np.array(date_order)
-        dates_ordered = date_array[date_filter]
-
-        self.dates_ordered = dates_ordered
         self.time_of_interest = time_of_interest
+
+    def _set_dates_ordered(self) -> None:
+        """
+        Order the current month's dates for single-date attempts.
+
+        Dates where every tile is within the cloud limit are tried first
+        (in cloud-coverage order); dates with partial tile coverage are tried
+        afterwards. In fallback mode, partial dates are handled by the
+        month fallback mosaic if no single date succeeds.
+
+        Sets:
+            Sets self.dates_ordered attribute
+        """
+        in_month = [
+            d
+            for d in self.date_list
+            if d.month == self.month_ and d.year == self.year_
+        ]
+
+        if self.compute_month_fallback and self.df_tile is not None:
+            # dates with no cloudy tile (all tile columns non-NaN)
+            clear_dates = set(self.df_tile.dropna().index)
+            ordered = [d for d in in_month if d in clear_dates] + [
+                d for d in in_month if d not in clear_dates
+            ]
+        else:
+            ordered = in_month
+
+        self.dates_ordered = np.array(ordered)
 
     def save_output_raster(
         self,
