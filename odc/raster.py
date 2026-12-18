@@ -1207,9 +1207,10 @@ class PCRasterData:
         """
         Merge multiple raster tiles into a single mosaic.
 
-        Tiles are wrapped in WarpedVRT (reprojection on read) and the merge is
-        bounded to the area of interest (self.gdf_bb), so only the AOI window
-        is read from each tile. No temporary files are created.
+        Tiles are wrapped in WarpedVRT (reprojection on read, each tile on its
+        own target grid) and the merge is bounded to the area of interest
+        (self.gdf_bb), so only the AOI window is read from each tile. No
+        temporary files are created.
 
         Args:
             raster_asset_list: List of raster file URLs or paths to merge
@@ -1234,35 +1235,43 @@ class PCRasterData:
         else:
             aoi_bounds = None
 
-        # Target grid of the tiles expressed in the target CRS (shared by all
-        # tiles of a band); used both for the WarpedVRT and the merge
+        # Output resolution of the bounded merge, taken from the first
+        # tile's reprojected grid (all tiles of a band share the same
+        # native resolution)
         with rasterio.open(raster_asset_list[0]) as first:
-            default_transform, default_width, default_height = (
-                calculate_default_transform(
-                    first.crs,
-                    self.projection_crs,
-                    first.width,
-                    first.height,
-                    *first.bounds,
-                )
+            default_transform, _, _ = calculate_default_transform(
+                first.crs,
+                self.projection_crs,
+                first.width,
+                first.height,
+                *first.bounds,
             )
         res = (abs(default_transform.a), abs(default_transform.e))
 
         # Wrap each tile in a WarpedVRT so reprojection happens on read, only
-        # for the windows requested by the bounded merge
+        # for the windows requested by the bounded merge. Each tile is
+        # reprojected onto its own target grid computed from its own bounds,
+        # so every tile covers its full footprint in the target CRS
         src_files_to_mosaic = []
         parent_datasets = []
         for assets in raster_asset_list:
             src = rasterio.open(assets)
             if src.crs != self.projection_crs:
                 log("mosaic_raster() - Reprojecting tile on read (WarpedVRT).")
+                tile_transform, tile_width, tile_height = calculate_default_transform(
+                    src.crs,
+                    self.projection_crs,
+                    src.width,
+                    src.height,
+                    *src.bounds,
+                )
                 src_files_to_mosaic.append(
                     WarpedVRT(
                         src,
                         crs=self.projection_crs,
-                        transform=default_transform,
-                        width=default_width,
-                        height=default_height,
+                        transform=tile_transform,
+                        width=tile_width,
+                        height=tile_height,
                         resampling=Resampling.nearest,
                     )
                 )
