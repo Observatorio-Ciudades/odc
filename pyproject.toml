@@ -1,6 +1,6 @@
 [project]
 name = "odc"
-version = "0.1.4.1"
+version = "0.1.5.1"
 description = "This package streamlines spatial analysis processes by integrating various libraries and developing first-party functions. It is designed as a low-code solution for spatial analysis."
 authors = [
     { name = "Observatorio de Ciudades", email = "observatoriodeciudades.tec@gmail.com" },
