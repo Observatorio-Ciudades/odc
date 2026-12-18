@@ -4,8 +4,8 @@
 # updated: 30/07/2026
 ################################################################################
 
-from typing import Callable, List, Optional, Tuple, Union
-from collections import Counter
+import time
+from typing import Callable, Dict, List, Optional, Tuple, Union
 
 import geopandas as gpd
 import igraph as ig
@@ -15,11 +15,11 @@ import osmnx as ox
 import pandas as pd
 from geopandas import GeoDataFrame
 from networkx import MultiDiGraph
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
 from shapely.geometry import Point
 from sklearn.neighbors import BallTree
-
-from tqdm import tqdm
 
 from joblib import Parallel, delayed, cpu_count
 
@@ -1296,128 +1296,251 @@ def _prepare_network_edges(
 
     return edges
 
-def _count_edges_chunk_time(
-    seeds_chunk: np.ndarray,
-    nearest_chunk: np.ndarray,
-    g: ig.Graph,
+def _resolve_beta(beta: float, prox_measure: str, walking_speed: float) -> float:
+    """
+    Convert the Huff decay parameter from meters to prox_measure's units.
+
+    Parameters
+    ----------
+    beta : float
+        Decay parameter per meter, used as f(d) = exp(-beta * d).
+    prox_measure : str
+        'length' (meters) or 'time_min' (minutes).
+    walking_speed : float
+        Walking speed in km/h, used for the meters -> minutes conversion.
+
+    Returns
+    -------
+    float
+        Beta in the same units as prox_measure. With walking_speed=4.0 km/h,
+        0.001 per meter becomes ~0.0667 per minute.
+    """
+    if prox_measure == "length":
+        return float(beta)
+    # One minute at walking_speed km/h covers walking_speed * 1000 / 60
+    # meters, so the per-minute beta is the per-meter beta times that distance.
+    return float(beta) * (walking_speed * 1000.0 / 60.0)
+
+
+def _build_csr_graph(
+    u_idx: np.ndarray,
+    v_idx: np.ndarray,
     weights: np.ndarray,
-    nodes_arr: np.ndarray,
-    edges_df: pd.DataFrame,
-    evaluated_threshold: float,
-    prox_measure: str,
-) -> Counter:
+    n_nodes: int,
+) -> Tuple[csr_matrix, Tuple[np.ndarray, np.ndarray]]:
     """
-    Process a chunk of POIs with threshold-based edge counting.
+    Build the undirected graph's sparse matrix and the node-pair -> edge-row map.
 
-    Worker function executed in parallel by joblib. Counts edges traversed
-    in shortest paths from each seed within the evaluation threshold.
+    Two precautions are required:
 
-    Parameters
-    ----------
-    seeds_chunk : numpy.ndarray
-        Array of igraph node indices for POI seeds in this chunk
-    nearest_chunk : numpy.ndarray
-        Array of nearest network node IDs corresponding to seeds
-    g : igraph.Graph
-        Full network graph converted to igraph format
-    weights : numpy.ndarray
-        Edge weight array for shortest path calculations
-    nodes_arr : numpy.ndarray
-        Array of original node IDs (osmid values)
-    edges_df : pandas.DataFrame
-        Edge dataframe with u, v, key, and prox_measure columns
-    evaluated_threshold : float
-        Threshold value for filtering reachable nodes (meters or minutes)
-    prox_measure : str
-        Weight column name ('length' or 'time_min')
+    - `csr_matrix` sums repeated entries, and OSMnx networks have parallel
+      edges (same node pair, different geometry), so pairs are deduplicated
+      beforehand keeping the minimum weight. A shortest path never uses the
+      more expensive parallel edge, so this does not change the result.
+    - Self-loops (u == v) are dropped for the same reason.
 
     Returns
     -------
-    collections.Counter
-        Partial counter of edge traversals for this chunk
+    tuple of (csr_matrix, (pair_sorted, row_of_pair))
+        The graph matrix, plus the sorted node-pair keys and their edges_df
+        row numbers, so counts can be mapped back to the original rows.
+        The pair key is min(u, v) * n_nodes + max(u, v).
     """
-    edge_counts = Counter()
-    for seed, source_osmid in zip(seeds_chunk, nearest_chunk):
-        dist_row = np.asarray(
-            g.distances([seed], weights=weights, algorithm="dijkstra")[0]
-        )
-        edges_i = count_edges_steps_individual(
-            dist_row,
-            source_osmid,
-            evaluated_threshold,
-            nodes_arr,
-            edges_df,
-            prox_measure,
-        )
-        edge_counts.update(edges_i)
-    return edge_counts
+    keep = u_idx != v_idx
+    uu = u_idx[keep]
+    vv = v_idx[keep]
+    ww = weights[keep]
+    rows = np.flatnonzero(keep)
 
+    lo = np.minimum(uu, vv).astype(np.int64)
+    hi = np.maximum(uu, vv).astype(np.int64)
+    pair = lo * np.int64(n_nodes) + hi
 
-def count_edges_steps_individual(
-    dist_row: np.ndarray,
-    source_osmid: int,
-    evaluated_dist: float,
-    nodes_arr: np.ndarray,
-    edges_df: pd.DataFrame,
-    prox_measure: str,
-) -> List[Tuple[int, int, int]]:
-    """
-    Count edges traversed for a single POI within distance/time threshold.
-
-    Extracts reachable subgraph based on threshold, computes shortest paths
-    from source node, and returns all edges traversed across all paths.
-
-    Parameters
-    ----------
-    dist_row : numpy.ndarray
-        Array of distances from source_osmid to all nodes in subgraph
-    source_osmid : int
-        Original node ID of the starting point (POI location)
-    evaluated_dist : float
-        Threshold value for filtering reachable nodes (meters or minutes)
-    nodes_arr : numpy.ndarray
-        Array of original node IDs (osmid values) matching graph structure
-    edges_df : pandas.DataFrame
-        Edge dataframe with u, v, key, and prox_measure columns
-    prox_measure : str
-        Weight column name ('length' or 'time_min')
-
-    Returns
-    -------
-    list of tuple
-        List of (u, v, key) tuples representing traversed edges.
-        Empty list if no valid paths found.
-    """
-    nodes_filter = nodes_arr[dist_row < evaluated_dist]
-    if len(nodes_filter) < 2:
-        return []
-
-    ef = edges_df.loc[
-        edges_df.u.isin(nodes_filter) | edges_df.v.isin(nodes_filter)
-    ].reset_index(drop=True)
-
-    sub_nodes = np.array(list(set(ef.u).union(set(ef.v))))
-    sub_nodes_df = pd.DataFrame(sub_nodes, columns=["osmid"])
-
-    g_f, w_f, sub_map = to_igraph(
-        sub_nodes_df, ef.copy(), weight=prox_measure
+    # Sort by (pair, weight, row) and keep the first occurrence of each pair:
+    # the minimum-weight edge. Ties break by original row for determinism.
+    order = np.lexsort((rows, ww, pair))
+    pair_s, ww_s, lo_s, hi_s, rows_s = (
+        pair[order], ww[order], lo[order], hi[order], rows[order]
     )
+    first = np.ones(len(pair_s), dtype=bool)
+    first[1:] = pair_s[1:] != pair_s[:-1]
 
-    if source_osmid not in sub_map:
-        return []
+    lo_u, hi_u, w_u, row_u = lo_s[first], hi_s[first], ww_s[first], rows_s[first]
 
-    try:
-        routes = g_f.get_shortest_paths(
-            sub_map[source_osmid],
-            weights=w_f,
-            output="epath",
-            algorithm="dijkstra",
-        )
-    except Exception:
-        return []
+    data = np.concatenate([w_u, w_u])
+    ri = np.concatenate([lo_u, hi_u])
+    ci = np.concatenate([hi_u, lo_u])
+    graph = csr_matrix((data, (ri, ci)), shape=(n_nodes, n_nodes))
 
-    endpoints = list(zip(ef.u, ef.v, ef.key))
-    return [endpoints[e] for r in routes for e in r]
+    # The pair -> row map is kept as two sorted arrays so lookups vectorize
+    # with searchsorted outside the hot loop.
+    pair_u = lo_u * np.int64(n_nodes) + hi_u
+    sort_p = np.argsort(pair_u)
+    return graph, (pair_u[sort_p], row_u[sort_p].astype(np.int64))
+
+
+def _shortest_path_tree(graph: csr_matrix, seed: int, threshold: float):
+    """
+    Pruned Dijkstra from one seed, cut at the threshold.
+
+    Returns (dist, pred, reach, order): distances, predecessors, the nodes
+    within the threshold, and those nodes ordered from farthest to nearest.
+    """
+    dist, pred = dijkstra(
+        graph,
+        directed=False,
+        indices=int(seed),
+        limit=threshold,
+        return_predecessors=True,
+    )
+    reach = np.flatnonzero(dist < threshold)
+    order = reach[np.argsort(-dist[reach], kind="stable")]
+    return dist, pred, reach, order
+
+
+def _accumulate_subtree(orden, pred, acc, counts, edge_map, n_nodes):
+    """
+    Propagate accumulators from leaves to root over the shortest-path tree.
+
+    `orden` runs from farthest to nearest, so when a node is reached it
+    already holds the sum of what its children sent up, and the edge to its
+    parent owes exactly that total. The (node, parent) -> edge row lookup is
+    vectorized before the loop; the loop itself stays sequential because a
+    node needs its children's total before passing its own to the parent.
+    """
+    if len(orden) == 0:
+        return
+    pair_sorted, row_of_pair = edge_map
+
+    parents = pred[orden]
+    has_parent = parents >= 0
+    lo = np.minimum(parents, orden)
+    hi = np.maximum(parents, orden)
+    keys = lo.astype(np.int64) * np.int64(n_nodes) + hi.astype(np.int64)
+    pos = np.searchsorted(pair_sorted, keys)
+    pos_ok = np.clip(pos, 0, len(pair_sorted) - 1)
+    valid = has_parent & (pair_sorted[pos_ok] == keys)
+    edge_rows = row_of_pair[pos_ok]
+
+    for i in range(len(orden)):
+        v = orden[i]
+        a = acc[v]
+        acc[v] = 0.0
+        if a == 0.0:
+            continue
+        p = parents[i]
+        if p < 0:
+            continue  # the root has no edge upward
+        if valid[i]:
+            counts[edge_rows[i]] += a
+        acc[p] += a
+
+
+def _boundary_nodes(graph, reach, dist, threshold):
+    """
+    Nodes one edge beyond the reachable zone that are already outside the
+    threshold. Only used when include_boundary=True.
+
+    Returns (nodes, parent, distance) for the boundary nodes.
+    """
+    indptr, indices, data = graph.indptr, graph.indices, graph.data
+    best: Dict[int, Tuple[float, int]] = {}
+    for u in reach:
+        for k in range(indptr[u], indptr[u + 1]):
+            w = indices[k]
+            if dist[w] < threshold:
+                continue
+            d = dist[u] + data[k]
+            prev = best.get(w)
+            if prev is None or d < prev[0]:
+                best[w] = (d, u)
+    if not best:
+        return np.empty(0, dtype=np.int64), {}, {}
+    nodes = np.fromiter(best.keys(), dtype=np.int64, count=len(best))
+    return nodes, {n: best[n][1] for n in best}, {n: best[n][0] for n in best}
+
+
+def _huff_weights_chunk(seeds_chunk, graph, threshold, population, beta, n_nodes):
+    """
+    Huff pass 1: accumulate f(d) = exp(-beta * d) per populated node over all
+    POIs in the chunk.
+
+    Returns (f_sum, n_pairs): the per-node decay sums and the number of
+    weighted (POI, node) pairs.
+    """
+    f_sum = np.zeros(n_nodes, dtype=np.float64)
+    n_pairs = 0
+    for seed in seeds_chunk:
+        dist, _pred, reach, _order = _shortest_path_tree(graph, seed, threshold)
+        if len(reach) == 0:
+            continue
+        pop = population[reach]
+        populated = reach[pop > 0]
+        if len(populated) == 0:
+            continue
+        np.add.at(f_sum, populated, np.exp(-beta * dist[populated]))
+        n_pairs += len(populated)
+    return f_sum, n_pairs
+
+
+def _count_edges_chunk(
+    seeds_chunk,
+    graph,
+    threshold,
+    population,
+    beta,
+    f_sum,
+    edge_map,
+    n_nodes,
+    n_edges,
+    include_boundary,
+):
+    """
+    Huff pass 2: shortest-path tree per POI and per-edge accumulation.
+
+    Worker function executed in parallel by joblib.
+
+    Returns (counts, n_used, n_skipped): the edge count array, the number of
+    POIs with a usable neighborhood, and the number skipped (|reach| < 2).
+    """
+    counts = np.zeros(n_edges, dtype=np.float64)
+    acc = np.zeros(n_nodes, dtype=np.float64)
+    n_used = n_skipped = 0
+
+    for seed in seeds_chunk:
+        dist, pred, reach, order = _shortest_path_tree(graph, seed, threshold)
+
+        if len(reach) < 2:
+            n_skipped += 1
+            continue
+        n_used += 1
+
+        if population is None:
+            acc[reach] += 1.0
+            if include_boundary:
+                extra, parent, dist_b = _boundary_nodes(graph, reach, dist, threshold)
+                for b in extra:
+                    acc[b] += 1.0
+                    pred[b] = parent[b]
+                    dist[b] = dist_b[b]
+                order = np.concatenate([extra, order])
+        else:
+            pop = population[reach]
+            populated = reach[pop > 0]
+            if len(populated) == 0:
+                continue
+            fs = f_sum[populated]
+            valid = fs > 0
+            populated = populated[valid]
+            if len(populated) == 0:
+                continue
+            acc[populated] += (
+                population[populated] * np.exp(-beta * dist[populated]) / fs[valid]
+            )
+
+        _accumulate_subtree(order, pred, acc, counts, edge_map, n_nodes)
+
+    return counts, n_used, n_skipped
 
 
 def count_edges_steps_time(
@@ -1432,44 +1555,73 @@ def count_edges_steps_time(
     max_walking_distance: Optional[float] = None,
     n_jobs: int = -1,
     progress_callback: Optional[Callable] = None,
-):
+    node_population: Optional[Dict[int, float]] = None,
+    beta: float = 0.001,
+    include_boundary: bool = False,
+) -> gpd.GeoDataFrame:
     """
-    Count edges traversed within a time (in minutos) or distance (in meters) threshold from POIs.
+    Count how many times each edge is traversed by trips from POIs within a
+    time (minutes) or distance (meters) threshold.
+
+    Without `node_population`, every shortest path from a POI to a reachable
+    node contributes 1 to each edge it uses. With `node_population`, each
+    node's population is first split among the POIs that reach it within the
+    threshold, in proportion to a distance-decay function (Huff model,
+    f(d) = exp(-beta * d)), and edges accumulate that weighted population:
+    a simulated count of people passing through each edge.
 
     Parameters
     ----------
     G : networkx.MultiDiGraph
-        Network graph for nearest_nodes search
+        Network graph for nearest_nodes search. Must have 'crs' in
+        G.graph and 'x'/'y' node attributes.
     nodes : geopandas.GeoDataFrame
-        Network nodes with 'osmid' column and geometries (EPSG:4326)
+        Network nodes with 'osmid' column (or index) and geometries (EPSG:4326).
     edges : geopandas.GeoDataFrame
         Network edges with 'u', 'v' columns and 'length' (EPSG:4326).
-        Will normalize 'key' column if missing (sets to 0).
+        'key' is normalized to 0 if missing.
     pois_gdf : geopandas.GeoDataFrame
-        Points of interest (Point geometries, EPSG:4326)
+        Points of interest (Point geometries, EPSG:4326).
     prox_measure : str, default 'time_min'
-        Travel cost measure: 'time_min' (minutes) or 'length' (meters)
+        Travel cost measure: 'time_min' (minutes) or 'length' (meters).
     trip_time : float or None, default None
-        Threshold value. Minutes if prox_measure='time_min', meters if 'length'.
-        Required when prox_measure='time_min'.
+        Threshold value. Minutes if prox_measure='time_min', meters if
+        'length'. Defaults to 20.0 minutes or 2000.0 meters.
     walking_speed : float, default 4.0
-        Walking speed in km/h for time calculations
+        Walking speed in km/h, used to derive time_min from length and to
+        convert beta to minutes.
     projected_crs : str, default 'EPSG:6372'
-        Projected CRS for accurate length calculations
+        Projected CRS used to fill missing edge lengths.
     max_walking_distance : float or None, default None
-        Maximum distance in meters to consider POI accessible from network.
-        Filters POIs beyond this distance before counting.
+        Maximum distance in meters between a POI and its nearest node.
+        POIs beyond it are filtered out before counting. Requires a
+        'distance_node' column in pois_gdf.
     n_jobs : int, default -1
-        Number of parallel jobs (-1 = all CPUs)
+        Number of parallel jobs (-1 = all CPUs).
     progress_callback : callable, optional
-        Function for progress updates
+        Reserved for progress reporting; currently unused.
+    node_population : dict, optional
+        {osmid: population} per network node. If None (default), edges are
+        counted unweighted (each route contributes 1). If given, the Huff
+        allocation described above is used and counts are floats.
+    beta : float, default 0.001
+        Decay parameter of f(d) = exp(-beta * d), expressed per meter.
+        Converted to minutes internally when prox_measure='time_min'.
+    include_boundary : bool, default False
+        Only affects the unweighted count. With True, routes to nodes one
+        edge beyond the threshold (the boundary ring) are counted as well.
 
     Returns
     -------
     geopandas.GeoDataFrame
-        Edges with 'passing_count' column indicating traversal frequency
-        Maintains original CRS and geometry
+        Edges with a 'passing_count' column (integer counts, or weighted
+        population floats when node_population is given), attached by row
+        position. Identical to merging on (u, v, key) as long as that tuple
+        is unique, the normal case for OSMnx edges. Maintains the original
+        CRS and geometry.
     """
+    t0 = time.perf_counter()
+
     # Validate inputs
     _validate_edge_count_inputs(
         G, nodes, edges, pois_gdf, prox_measure, walking_speed
@@ -1499,87 +1651,128 @@ def count_edges_steps_time(
         pois_gdf = pois_gdf[pois_gdf["distance_node"] <= max_walking_distance].copy()
         log(f"Filtered to {len(pois_gdf)} POIs within {max_walking_distance}m")
 
-    #Convert to igraph — include u, v, key, weight
     edges_df = edges_prepared.reset_index()[["u", "v", "key", prox_measure]].copy()
     nodes_df = nodes.reset_index()[["osmid"]].copy()
 
-    g, weights, node_mapping = to_igraph(
-        nodes_df.copy(),
-        edges_df.copy(),
-        weight=prox_measure,
-    )
-    nodes_arr = np.array(list(node_mapping.keys()))
+    osmids = nodes_df["osmid"].to_numpy()
+    # Same convention as to_igraph: dict(zip(osmid, range(n))).
+    node_mapping = dict(zip(osmids.tolist(), range(len(osmids))))
+    n_nodes = len(osmids)
+    n_edges = len(edges_df)
 
+    u_idx = edges_df["u"].map(node_mapping)
+    v_idx = edges_df["v"].map(node_mapping)
+    if u_idx.isna().any() or v_idx.isna().any():
+        missing = int(u_idx.isna().sum() + v_idx.isna().sum())
+        raise ValueError(
+            f"{missing} edge endpoints reference osmids not present in nodes"
+        )
+    u_idx = u_idx.to_numpy(dtype=np.int64)
+    v_idx = v_idx.to_numpy(dtype=np.int64)
+
+    weights = edges_df[prox_measure].to_numpy(dtype=np.float64)
+    if not np.isfinite(weights).all() or (weights < 0).any():
+        bad = int((~np.isfinite(weights)).sum() + (weights < 0).sum())
+        raise ValueError(
+            f"{bad} edges with non-finite or negative weight '{prox_measure}'"
+        )
+
+    # Handle empty case
+    if len(pois_gdf) == 0:
+        log("No POIs found - returning edges with zero counts")
+        edges_count = edges.reset_index().copy()
+        edges_count["passing_count"] = 0
+        return gpd.GeoDataFrame(edges_count, geometry="geometry", crs=edges.crs)
+
+    graph, edge_map = _build_csr_graph(u_idx, v_idx, weights, n_nodes)
+
+    # Find nearest node for each POI
     nodes_for_nn = nodes.copy()
     if "osmid" in nodes_for_nn.columns:
         nodes_for_nn = nodes_for_nn.set_index("osmid")
-
-    # Find nearest nodes for each POI
-    pois_df = pd.DataFrame({
-        "nearest_node": nearest_nodes(
-            G,
-            nodes_for_nn,
-            list(pois_gdf.geometry.x),
-            list(pois_gdf.geometry.y),
+    nearest = np.asarray(
+        nearest_nodes(
+            G, nodes_for_nn, list(pois_gdf.geometry.x), list(pois_gdf.geometry.y)
         )
-    })
-    seeds = get_seeds(pois_df, node_mapping, "nearest_node")
-    nearest = pois_df.nearest_node.to_numpy()
+    )
+    seeds = np.array([node_mapping[i] for i in nearest.tolist()], dtype=np.int64)
 
-    # Handle empty case
-    if len(seeds) == 0 or len(nearest) == 0:
-        log(f"No POIs found - returning edges with zero counts")
-        edges_count = edges.reset_index()
-        edges_count["passing_count"] = 0
-        edges_count = gpd.GeoDataFrame(edges_count, geometry="geometry", crs=edges.crs)
-        return edges_count
+    t_prep = time.perf_counter() - t0
 
-    # Parallel chunk processing
+    # Huff phase: when population is given, beta is converted from meters to
+    # prox_measure's units and each node's population is split among the
+    # POIs that reach it, proportional to exp(-beta * d).
+    population = None
+    beta_resolved = 0.0
+    if node_population is not None:
+        beta_resolved = _resolve_beta(beta, prox_measure, walking_speed)
+        log(
+            f"Huff phase: beta = {beta_resolved:.5f} per "
+            f"{'minute' if prox_measure == 'time_min' else 'meter'}"
+        )
+        population = (
+            pd.Series(osmids).map(node_population).fillna(0.0).to_numpy(dtype=np.float64)
+        )
+        population[~np.isfinite(population)] = 0.0
+
+    # Split seeds into chunks for the parallel workers
     total_cores = cpu_count()
     n_workers = max(1, total_cores + n_jobs + 1) if n_jobs < 0 else max(1, n_jobs)
     n_workers = min(n_workers, max(1, len(seeds)))
+    chunks = [c for c in np.array_split(seeds, n_workers) if len(c) > 0]
 
-    n_chunks = max(1, min(len(seeds), n_workers * 4))
-    seed_chunks = np.array_split(np.asarray(seeds), n_chunks)
-    nearest_chunks = np.array_split(nearest, n_chunks)
-
-    tasks = (
-            delayed(_count_edges_chunk_time)(
-                sc, nc, g, weights, nodes_arr, edges_df, trip_time, prox_measure
+    t1 = time.perf_counter()
+    f_sum = None
+    t_huff = 0.0
+    if population is not None:
+        partials = Parallel(n_jobs=n_jobs)(
+            delayed(_huff_weights_chunk)(
+                c, graph, trip_time, population, beta_resolved, n_nodes
             )
-            for sc, nc in zip(seed_chunks, nearest_chunks)
-            if len(sc) > 0
+            for c in chunks
         )
-    n_tasks = sum(1 for sc in seed_chunks if len(sc) > 0)
+        f_sum = np.zeros(n_nodes, dtype=np.float64)
+        n_pairs = 0
+        for fs, npairs in partials:
+            f_sum += fs
+            n_pairs += npairs
+        t_huff = time.perf_counter() - t1
+        log(f"Huff phase: {n_pairs} weighted (POI, node) pairs")
 
-    results = Parallel(n_jobs=n_jobs, return_as="generator_unordered")(tasks)
-
-    edge_counts = Counter()
-    for partial in tqdm(results, total=n_tasks, desc=f"Counting edges ({prox_measure})"):
-        edge_counts.update(partial)
-
-    # Map counts back to edges GeoDataFrame — merge on u, v, key
-    counts_df = pd.DataFrame(
-        [(u, v, k, c) for (u, v, k), c in edge_counts.items()],
-        columns=["u", "v", "key", "passing_count"]
+    t2 = time.perf_counter()
+    partials = Parallel(n_jobs=n_jobs)(
+        delayed(_count_edges_chunk)(
+            c, graph, trip_time, population, beta_resolved, f_sum,
+            edge_map, n_nodes, n_edges, include_boundary,
+        )
+        for c in chunks
     )
+    counts = np.zeros(n_edges, dtype=np.float64)
+    n_used = n_skipped = 0
+    for partial, used, skipped in partials:
+        counts += partial
+        n_used += used
+        n_skipped += skipped
+    t_count = time.perf_counter() - t2
+    t_engine = time.perf_counter() - t1
 
-    edges_count = edges.reset_index().merge(
-        counts_df, on=["u", "v", "key"], how="left"
-    )
-    edges_count["passing_count"] = (
-        edges_count["passing_count"]
-        .infer_objects(copy=False)
-        .fillna(0)
-        .astype(int)
-    )
+    # Attach counts to the edges by row position
+    edges_count = edges.reset_index().copy()
+    if node_population is None:
+        # Without population the count is an integer by construction;
+        # rounding only cleans up floating-point summation noise across workers.
+        edges_count["passing_count"] = np.rint(counts).astype(np.int64)
+    else:
+        edges_count["passing_count"] = counts
 
-    # Restore original CRS
-    edges_count = gpd.GeoDataFrame(
-        edges_count,
-        geometry="geometry",
-        crs=edges.crs
-    )
+    edges_count = gpd.GeoDataFrame(edges_count, geometry="geometry", crs=edges.crs)
 
-    log(f"Completed: {len(edge_counts)} unique edges counted from {len(pois_gdf)} POIs")
+    log(
+        f"Completed: {int((counts != 0).sum())} edges with nonzero counts from "
+        f"{len(seeds)} POIs "
+        f"(prep {t_prep:.1f}s, engine {t_engine:.1f}s; "
+        f"Huff {t_huff:.1f}s, counting {t_count:.1f}s)"
+    )
+    if n_skipped:
+        log(f"{n_skipped} POIs with no usable neighborhood (|reach| < 2), skipped")
     return edges_count
