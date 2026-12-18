@@ -689,7 +689,7 @@ def proximity_isochrone(
 
     count_pois = (True, trip_time)
     nodes_analysis = nodes.reset_index().copy()
-    nodes_time = nodes.copy()
+    nodes_time = nodes.reset_index().copy()
 
     # Calculate distances
     poi_name = "poi"  # Required by function, has no effect on output
@@ -703,9 +703,17 @@ def proximity_isochrone(
         count_pois=count_pois,
     )
     # Extract from nodes_distance_prep the calculated pois count.
-    nodes_time[f"{poi_name}_{count_pois[1]}min"] = nodes_distance_prep[
-        f"{poi_name}_{count_pois[1]}min"
-    ]
+    # calculate_distance_nearest_poi returns only reachable nodes, indexed by
+    # osmid; merging on the osmid key keeps every node (NaN where unreachable).
+    nodes_distance_prep = nodes_distance_prep.reset_index()
+    if "osmid" not in nodes_distance_prep.columns:
+        nodes_distance_prep = nodes_distance_prep.rename(columns={"index": "osmid"})
+    nodes_time = pd.merge(
+        nodes_time,
+        nodes_distance_prep[["osmid", f"{poi_name}_{count_pois[1]}min"]],
+        on="osmid",
+        how="left",
+    )
 
     # Organice and filter output data
     nodes_time.reset_index(inplace=True)
@@ -1039,8 +1047,8 @@ def _calculate_poi_distances_batch(
     batch_size = 250 if len(nearest) % 250 == 0 else 200
     n_batches = len(nearest) // batch_size + (1 if len(nearest) % batch_size else 0)
 
-    time_results = []
-    count_results = []
+    time_cols = []
+    poiscount_cols = []
 
     for i in range(n_batches):
         if progress_callback:
@@ -1061,21 +1069,52 @@ def _calculate_poi_distances_batch(
             count_pois=count_pois,
         )
 
-        # Store results
-        time_results.append(batch_result[f"dist_{poi_name}"])
-        if count_pois[0]:
-            count_results.append(batch_result[f"{poi_name}_{count_pois[1]}min"])
+        # calculate_distance_nearest_poi returns only reachable nodes, indexed by
+        # osmid. Merge each batch on the osmid key so all nodes are preserved
+        # (NaN where a node is unreachable in that batch).
+        batch_result = batch_result.reset_index()
+        if "osmid" not in batch_result.columns:
+            batch_result = batch_result.rename(columns={"index": "osmid"})
 
-    # Combine batch results
-    if time_results:
-        # Find minimum time across all batches
-        all_times = pd.concat(time_results, axis=1)
-        nodes_time[f"time_{poi_name}"] = all_times.min(axis=1).values
+        # Extract this batch's time data into its own column
+        batch_time_col = f"time_{i}{poi_name}"
+        time_cols.append(batch_time_col)
+        nodes_time = pd.merge(
+            nodes_time,
+            batch_result[["osmid", f"dist_{poi_name}"]],
+            on="osmid",
+            how="left",
+        )
+        nodes_time.rename(columns={f"dist_{poi_name}": batch_time_col}, inplace=True)
 
-        # Sum counts across batches
+        # Extract this batch's pois count into its own column (if requested)
         if count_pois[0]:
-            all_counts = pd.concat(count_results, axis=1)
-            nodes_time[f"{poi_name}_{count_pois[1]}min"] = all_counts.sum(axis=1).values
+            batch_poiscount_col = f"{poi_name}_{i}_{count_pois[1]}min"
+            poiscount_cols.append(batch_poiscount_col)
+            nodes_time = pd.merge(
+                nodes_time,
+                batch_result[["osmid", f"{poi_name}_{count_pois[1]}min"]],
+                on="osmid",
+                how="left",
+            )
+            nodes_time.rename(
+                columns={f"{poi_name}_{count_pois[1]}min": batch_poiscount_col},
+                inplace=True,
+            )
+            # Turn count column to integer (NaN -> 0 for unreachable nodes)
+            nodes_time[batch_poiscount_col] = (
+                nodes_time[batch_poiscount_col].fillna(0).astype(int)
+            )
+
+    # Combine batch results: min time / sum count across the batch columns
+    if time_cols:
+        nodes_time[f"time_{poi_name}"] = nodes_time[time_cols].min(axis=1)
+        if count_pois[0]:
+            nodes_time[f"{poi_name}_{count_pois[1]}min"] = nodes_time[
+                poiscount_cols
+            ].sum(axis=1)
+    else:
+        nodes_time[f"time_{poi_name}"] = np.nan
 
     log(f"Completed proximity analysis for {poi_name}")
     return nodes_time
@@ -1109,7 +1148,7 @@ def _calculate_poi_distances_by_geometry(
 ):
     """Calculate distances by processing each geometry of interest separately."""
     nodes_analysis = nodes.reset_index().copy()
-    nodes_time = nodes.copy()
+    nodes_time = nodes.reset_index().copy()
 
     unique_geometries = nearest[goi_id].unique()
     log(f"Processing {len(unique_geometries)} unique geometries for {poi_name}")
@@ -1130,17 +1169,27 @@ def _calculate_poi_distances_by_geometry(
             count_pois=count_pois,
         )
 
-        # Process time data
+        # calculate_distance_nearest_poi returns only reachable nodes, indexed by
+        # osmid. Mapping by the osmid key assigns each value to its own node;
+        # unreachable nodes get NaN.
+        result = result.reset_index()
+        if "osmid" not in result.columns:
+            result = result.rename(columns={"index": "osmid"})
+        result = result.set_index("osmid")
+
+        # Process time data (min across geometries, skipping NaN)
+        batch_time = nodes_time["osmid"].map(result[f"dist_{poi_name}"])
         if i == 0:
-            nodes_time[f"time_{poi_name}"] = result[f"dist_{poi_name}"]
+            nodes_time[f"time_{poi_name}"] = batch_time
         else:
-            nodes_time[f"time_{poi_name}"] = np.minimum(
-                nodes_time[f"time_{poi_name}"], result[f"dist_{poi_name}"]
-            )
+            nodes_time[f"time_{poi_name}"] = pd.concat(
+                [nodes_time[f"time_{poi_name}"], batch_time], axis=1
+            ).min(axis=1)
 
         # Process count data (convert to binary for each geometry)
         if count_pois[0]:
-            binary_count = (result[f"{poi_name}_{count_pois[1]}min"] > 0).astype(int)
+            batch_count = nodes_time["osmid"].map(result[f"{poi_name}_{count_pois[1]}min"])
+            binary_count = (batch_count.fillna(0) > 0).astype(int)
 
             if i == 0:
                 nodes_time[f"{poi_name}_{count_pois[1]}min"] = binary_count
